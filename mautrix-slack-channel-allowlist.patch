@@ -1,0 +1,108 @@
+diff --git a/pkg/connector/allowlist_test.go b/pkg/connector/allowlist_test.go
+new file mode 100644
+index 0000000..d34337c
+--- /dev/null
++++ b/pkg/connector/allowlist_test.go
+@@ -0,0 +1,24 @@
++package connector
++
++import (
++	"testing"
++
++	"go.mau.fi/util/exsync"
++)
++
++func TestIsDMChannelAllowlist(t *testing.T) {
++	s := &SlackClient{Main: &SlackConnector{}, dmChannelIDs: exsync.NewSet[string]()}
++	s.Main.Config.DMOnly = true
++	s.Main.Config.ChannelAllowlist = []string{"C_ALLOWED"}
++	s.dmChannelIDs.Add("G_MPIM")
++	cases := map[string]bool{"D123": true, "G_MPIM": true, "C_ALLOWED": true, "C_OTHER": false, "G_PRIVATE": false}
++	for id, want := range cases {
++		if got := s.isDMChannel(id); got != want {
++			t.Errorf("isDMChannel(%q) = %v, want %v", id, got, want)
++		}
++	}
++	s.Main.Config.DMOnly = false
++	if !s.isDMChannel("C_OTHER") {
++		t.Error("dm_only=false must bridge everything")
++	}
++}
+diff --git a/pkg/connector/client.go b/pkg/connector/client.go
+index 096ad51..73be977 100644
+--- a/pkg/connector/client.go
++++ b/pkg/connector/client.go
+@@ -548,6 +548,9 @@ func (s *SlackClient) isDMChannel(channelID string) bool {
+ 	if !s.Main.Config.DMOnly || strings.HasPrefix(channelID, "D") {
+ 		return true
+ 	}
++	if slices.Contains(s.Main.Config.ChannelAllowlist, channelID) {
++		return true
++	}
+ 	return s.dmChannelIDs.Has(channelID)
+ }
+ 
+@@ -662,6 +665,9 @@ func (s *SlackClient) syncChannels(ctx context.Context, channels []*slack.Channe
+ 			}
+ 		}
+ 	}
++	if s.Main.Config.DMOnly {
++		channels = s.appendAllowlistedChannels(ctx, channels)
++	}
+ 	if latestMessageIDs != nil {
+ 		slices.SortFunc(channels, func(a, b *slack.Channel) int {
+ 			return cmp.Compare(latestMessageIDs[a.ID], latestMessageIDs[b.ID])
+@@ -813,3 +819,20 @@ func (s *SlackClient) FillBridgeState(state status.BridgeState) status.BridgeSta
+ 	state.Info["real_login_id"] = s.UserLogin.ID
+ 	return state
+ }
++
++// appendAllowlistedChannels adds channel_allowlist channels (not discovered in
++// dm_only mode) to the sync list. bhd patch.
++func (s *SlackClient) appendAllowlistedChannels(ctx context.Context, channels []*slack.Channel) []*slack.Channel {
++	for _, channelID := range s.Main.Config.ChannelAllowlist {
++		if slices.ContainsFunc(channels, func(ch *slack.Channel) bool { return ch.ID == channelID }) {
++			continue
++		}
++		ch, err := s.fetchChatInfoWithCache(ctx, channelID, false)
++		if err != nil {
++			zerolog.Ctx(ctx).Err(err).Str("channel_id", channelID).Msg("Failed to fetch allowlisted channel")
++			continue
++		}
++		channels = append(channels, ch)
++	}
++	return channels
++}
+diff --git a/pkg/connector/config.go b/pkg/connector/config.go
+index a4f443f..c326d07 100644
+--- a/pkg/connector/config.go
++++ b/pkg/connector/config.go
+@@ -40,6 +40,8 @@ type Config struct {
+ 	ParticipantSyncOnlyOnCreate bool `yaml:"participant_sync_only_on_create"`
+ 	MuteChannelsByDefault       bool `yaml:"mute_channels_by_default"`
+ 	DMOnly                      bool `yaml:"dm_only"`
++	// ChannelAllowlist: with dm_only, these channel IDs are bridged in addition to DMs (bhd patch).
++	ChannelAllowlist []string `yaml:"channel_allowlist"`
+ 
+ 	Backfill BackfillConfig `yaml:"backfill"`
+ 
+@@ -136,5 +138,6 @@ func upgradeConfig(helper up.Helper) {
+ 	helper.Copy(up.Bool, "participant_sync_only_on_create")
+ 	helper.Copy(up.Bool, "mute_channels_by_default")
+ 	helper.Copy(up.Bool, "dm_only")
++	helper.Copy(up.List, "channel_allowlist")
+ 	helper.Copy(up.Int, "backfill", "conversation_count")
+ }
+diff --git a/pkg/connector/example-config.yaml b/pkg/connector/example-config.yaml
+index 6478495..cb19afc 100644
+--- a/pkg/connector/example-config.yaml
++++ b/pkg/connector/example-config.yaml
+@@ -58,6 +58,8 @@ mute_channels_by_default: false
+ # conversation discovery is limited to DMs and channel-scoped events are ignored.
+ # Other Slack API responses may still include channel metadata, which is not bridged.
+ dm_only: false
++# Channel IDs (C.../G...) bridged in addition to DMs when dm_only is true. Others are ignored.
++channel_allowlist: []
+ 
+ # Options for backfilling messages from Slack.
+ backfill:
