@@ -178,7 +178,7 @@ index 0000000..d34337c
 +	}
 +}
 diff --git a/pkg/connector/client.go b/pkg/connector/client.go
-index 096ad51..0ac7bee 100644
+index 096ad51..cf2b188 100644
 --- a/pkg/connector/client.go
 +++ b/pkg/connector/client.go
 @@ -536,21 +536,51 @@ func (s *SlackClient) addDMChannelIDUnchecked(channelID string) {
@@ -250,6 +250,15 @@ index 096ad51..0ac7bee 100644
  	if latestMessageIDs != nil {
  		slices.SortFunc(channels, func(a, b *slack.Channel) int {
  			return cmp.Compare(latestMessageIDs[a.ID], latestMessageIDs[b.ID])
+@@ -690,7 +723,7 @@ func (s *SlackClient) syncChannels(ctx context.Context, channels []*slack.Channe
+ 		// TODO fetch latest message from channel info when using bot account?
+ 		s.Main.br.QueueRemoteEvent(s.UserLogin, s.wrapChatResync(simplevent.EventMeta{
+ 			PortalKey:    portalKey,
+-			CreatePortal: hasCounts || (!ch.IsIM && !ch.IsMpIM),
++			CreatePortal: hasCounts || (!ch.IsIM && !ch.IsMpIM) || slices.Contains(s.Main.Config.CreatePortals, ch.ID),
+ 			LogContext: func(c zerolog.Context) zerolog.Context {
+ 				return c.
+ 					Str("event_ts", "").
 @@ -813,3 +846,20 @@ func (s *SlackClient) FillBridgeState(state status.BridgeState) status.BridgeSta
  	state.Info["real_login_id"] = s.UserLogin.ID
  	return state
@@ -258,7 +267,7 @@ index 096ad51..0ac7bee 100644
 +// appendAllowlistedChannels adds channel_allowlist channels (not discovered in
 +// dm_only mode) to the sync list. bhd patch.
 +func (s *SlackClient) appendAllowlistedChannels(ctx context.Context, channels []*slack.Channel) []*slack.Channel {
-+	for _, channelID := range s.Main.Config.ChannelAllowlist {
++	for _, channelID := range slices.Concat(s.Main.Config.ChannelAllowlist, s.Main.Config.CreatePortals) {
 +		if slices.ContainsFunc(channels, func(ch *slack.Channel) bool { return ch.ID == channelID }) {
 +			continue
 +		}
@@ -272,23 +281,31 @@ index 096ad51..0ac7bee 100644
 +	return channels
 +}
 diff --git a/pkg/connector/config.go b/pkg/connector/config.go
-index a4f443f..c326d07 100644
+index a4f443f..290228f 100644
 --- a/pkg/connector/config.go
 +++ b/pkg/connector/config.go
-@@ -40,6 +40,8 @@ type Config struct {
+@@ -40,6 +40,14 @@ type Config struct {
  	ParticipantSyncOnlyOnCreate bool `yaml:"participant_sync_only_on_create"`
  	MuteChannelsByDefault       bool `yaml:"mute_channels_by_default"`
  	DMOnly                      bool `yaml:"dm_only"`
 +	// ChannelAllowlist: with dm_only, these channel IDs are bridged in addition to DMs (bhd patch).
 +	ChannelAllowlist []string `yaml:"channel_allowlist"`
++	// CreatePortals: channel IDs whose portal room is created at sync even without
++	// any message (empty / closed group DM). bhd patch (CS-168).
++	CreatePortals []string `yaml:"create_portals"`
++	// ReadOnlyChannels: channel IDs where every Matrix->Slack action is refused (message,
++	// edit, delete, reaction, read receipt, typing, name/topic/membership). bhd patch (CS-168).
++	ReadOnlyChannels []string `yaml:"readonly_channels"`
  
  	Backfill BackfillConfig `yaml:"backfill"`
  
-@@ -136,5 +138,6 @@ func upgradeConfig(helper up.Helper) {
+@@ -136,5 +144,8 @@ func upgradeConfig(helper up.Helper) {
  	helper.Copy(up.Bool, "participant_sync_only_on_create")
  	helper.Copy(up.Bool, "mute_channels_by_default")
  	helper.Copy(up.Bool, "dm_only")
 +	helper.Copy(up.List, "channel_allowlist")
++	helper.Copy(up.List, "create_portals")
++	helper.Copy(up.List, "readonly_channels")
  	helper.Copy(up.Int, "backfill", "conversation_count")
  }
 diff --git a/pkg/connector/dmgate_test.go b/pkg/connector/dmgate_test.go
@@ -436,18 +453,137 @@ index 0000000..1d0913b
 +	}
 +}
 diff --git a/pkg/connector/example-config.yaml b/pkg/connector/example-config.yaml
-index 6478495..cb19afc 100644
+index 6478495..f5743f1 100644
 --- a/pkg/connector/example-config.yaml
 +++ b/pkg/connector/example-config.yaml
-@@ -58,6 +58,8 @@ mute_channels_by_default: false
+@@ -58,6 +58,13 @@ mute_channels_by_default: false
  # conversation discovery is limited to DMs and channel-scoped events are ignored.
  # Other Slack API responses may still include channel metadata, which is not bridged.
  dm_only: false
 +# Channel IDs (C.../G...) bridged in addition to DMs when dm_only is true. Others are ignored.
 +channel_allowlist: []
++# Channel IDs whose portal room is created at sync even when Slack reports no message yet.
++create_portals: []
++# Channel IDs where nothing is ever sent Matrix -> Slack (messages, edits, deletes, reactions,
++# read receipts, typing, name/topic/membership changes are all refused).
++readonly_channels: []
  
  # Options for backfilling messages from Slack.
  backfill:
+diff --git a/pkg/connector/handlematrix.go b/pkg/connector/handlematrix.go
+index 92fd87f..a6c30ce 100644
+--- a/pkg/connector/handlematrix.go
++++ b/pkg/connector/handlematrix.go
+@@ -48,6 +48,9 @@ var (
+ )
+ 
+ func (s *SlackClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2.MatrixMessage) (*bridgev2.MatrixMessageResponse, error) {
++	if s.isReadOnlyPortal(msg.Portal) {
++		return nil, errReadOnlyChannel
++	}
+ 	if s.Client == nil {
+ 		return nil, bridgev2.ErrNotLoggedIn
+ 	}
+@@ -150,6 +153,9 @@ func (s *SlackClient) sendToSlack(
+ }
+ 
+ func (s *SlackClient) HandleMatrixEdit(ctx context.Context, msg *bridgev2.MatrixEdit) error {
++	if s.isReadOnlyPortal(msg.Portal) {
++		return errReadOnlyChannel
++	}
+ 	if s.Client == nil {
+ 		return bridgev2.ErrNotLoggedIn
+ 	}
+@@ -286,6 +292,9 @@ func wrapSlackMatrixError(err error) error {
+ }
+ 
+ func (s *SlackClient) HandleMatrixMessageRemove(ctx context.Context, msg *bridgev2.MatrixMessageRemove) error {
++	if s.isReadOnlyPortal(msg.Portal) {
++		return errReadOnlyChannel
++	}
+ 	if s.Client == nil {
+ 		return bridgev2.ErrNotLoggedIn
+ 	}
+@@ -307,6 +316,9 @@ func unknownEmojiError(key string) error {
+ }
+ 
+ func (s *SlackClient) PreHandleMatrixReaction(ctx context.Context, msg *bridgev2.MatrixReaction) (resp bridgev2.MatrixReactionPreResponse, err error) {
++	if s.isReadOnlyPortal(msg.Portal) {
++		return resp, errReadOnlyChannel
++	}
+ 	key := msg.Content.RelatesTo.Key
+ 	var emojiID string
+ 	if strings.ContainsRune(key, ':') {
+@@ -335,6 +347,9 @@ func (s *SlackClient) PreHandleMatrixReaction(ctx context.Context, msg *bridgev2
+ }
+ 
+ func (s *SlackClient) HandleMatrixReaction(ctx context.Context, msg *bridgev2.MatrixReaction) (reaction *database.Reaction, err error) {
++	if s.isReadOnlyPortal(msg.Portal) {
++		return nil, errReadOnlyChannel
++	}
+ 	if s.Client == nil {
+ 		return nil, bridgev2.ErrNotLoggedIn
+ 	}
+@@ -351,6 +366,9 @@ func (s *SlackClient) HandleMatrixReaction(ctx context.Context, msg *bridgev2.Ma
+ }
+ 
+ func (s *SlackClient) HandleMatrixReactionRemove(ctx context.Context, msg *bridgev2.MatrixReactionRemove) error {
++	if s.isReadOnlyPortal(msg.Portal) {
++		return errReadOnlyChannel
++	}
+ 	if s.Client == nil {
+ 		return bridgev2.ErrNotLoggedIn
+ 	}
+@@ -369,6 +387,9 @@ func (s *SlackClient) HandleMatrixReactionRemove(ctx context.Context, msg *bridg
+ }
+ 
+ func (s *SlackClient) HandleMatrixReadReceipt(ctx context.Context, msg *bridgev2.MatrixReadReceipt) error {
++	if s.isReadOnlyPortal(msg.Portal) {
++		return nil
++	}
+ 	if s.Client == nil {
+ 		return bridgev2.ErrNotLoggedIn
+ 	} else if !s.IsRealUser {
+@@ -421,6 +442,9 @@ func (s *SlackClient) HandleMatrixReadReceipt(ctx context.Context, msg *bridgev2
+ }
+ 
+ func (s *SlackClient) HandleMatrixTyping(ctx context.Context, msg *bridgev2.MatrixTyping) error {
++	if s.isReadOnlyPortal(msg.Portal) {
++		return nil
++	}
+ 	if s.Client == nil {
+ 		return bridgev2.ErrNotLoggedIn
+ 	} else if !s.IsRealUser || !msg.IsTyping {
+@@ -441,6 +465,9 @@ func (s *SlackClient) HandleMatrixTyping(ctx context.Context, msg *bridgev2.Matr
+ }
+ 
+ func (s *SlackClient) HandleMatrixRoomName(ctx context.Context, msg *bridgev2.MatrixRoomName) (bool, error) {
++	if s.isReadOnlyPortal(msg.Portal) {
++		return false, errReadOnlyChannel
++	}
+ 	_, channelID := slackid.ParsePortalID(msg.Portal.ID)
+ 	if channelID == "" {
+ 		return false, errors.New("invalid channel ID")
+@@ -456,6 +483,9 @@ func (s *SlackClient) HandleMatrixRoomName(ctx context.Context, msg *bridgev2.Ma
+ }
+ 
+ func (s *SlackClient) HandleMatrixMembership(ctx context.Context, msg *bridgev2.MatrixMembershipChange) (*bridgev2.MatrixMembershipResult, error) {
++	if s.isReadOnlyPortal(msg.Portal) {
++		return nil, errReadOnlyChannel
++	}
+ 	if msg.Type.IsSelf && msg.OrigSender != nil {
+ 		return nil, nil
+ 	}
+@@ -511,6 +541,9 @@ func (s *SlackClient) HandleMatrixMembership(ctx context.Context, msg *bridgev2.
+ }
+ 
+ func (s *SlackClient) HandleMatrixRoomTopic(ctx context.Context, msg *bridgev2.MatrixRoomTopic) (bool, error) {
++	if s.isReadOnlyPortal(msg.Portal) {
++		return false, errReadOnlyChannel
++	}
+ 	_, channelID := slackid.ParsePortalID(msg.Portal.ID)
+ 	if channelID == "" {
+ 		return false, errors.New("invalid channel ID")
 diff --git a/pkg/connector/handleslack.go b/pkg/connector/handleslack.go
 index a5b54b1..952c3ee 100644
 --- a/pkg/connector/handleslack.go
@@ -461,3 +597,109 @@ index a5b54b1..952c3ee 100644
  			return nil, nil
  		}
  	}
+diff --git a/pkg/connector/readonly.go b/pkg/connector/readonly.go
+new file mode 100644
+index 0000000..6f62cc8
+--- /dev/null
++++ b/pkg/connector/readonly.go
+@@ -0,0 +1,33 @@
++package connector
++
++// bhd patch (CS-168): readonly_channels. Every Matrix -> Slack action for a listed
++// channel is refused before any Slack API call; Slack -> Matrix stays untouched.
++
++import (
++	"errors"
++	"slices"
++
++	"maunium.net/go/mautrix/bridgev2"
++	"maunium.net/go/mautrix/event"
++
++	"go.mau.fi/mautrix-slack/pkg/slackid"
++)
++
++var errReadOnlyChannel = bridgev2.WrapErrorInStatus(errors.New("channel is read-only (readonly_channels)")).
++	WithMessage("this Slack conversation is bridged read-only; nothing is sent to Slack").
++	WithIsCertain(true).
++	WithSendNotice(true).
++	WithErrorReason(event.MessageStatusUnsupported).
++	WithStatus(event.MessageStatusFail)
++
++func (s *SlackClient) isReadOnlyChannel(channelID string) bool {
++	return channelID != "" && slices.Contains(s.Main.Config.ReadOnlyChannels, channelID)
++}
++
++func (s *SlackClient) isReadOnlyPortal(portal *bridgev2.Portal) bool {
++	if portal == nil {
++		return false
++	}
++	_, channelID := slackid.ParsePortalID(portal.ID)
++	return s.isReadOnlyChannel(channelID)
++}
+diff --git a/pkg/connector/readonly_test.go b/pkg/connector/readonly_test.go
+new file mode 100644
+index 0000000..129be1d
+--- /dev/null
++++ b/pkg/connector/readonly_test.go
+@@ -0,0 +1,61 @@
++package connector
++
++import (
++	"context"
++	"strings"
++	"testing"
++
++	"maunium.net/go/mautrix/bridgev2"
++	"maunium.net/go/mautrix/bridgev2/database"
++	"maunium.net/go/mautrix/bridgev2/networkid"
++)
++
++func testPortal(id string) *bridgev2.Portal {
++	return &bridgev2.Portal{Portal: &database.Portal{PortalKey: networkid.PortalKey{ID: networkid.PortalID(id)}}}
++}
++
++// Client is nil on purpose: a read-only refusal must happen before any Slack call.
++func TestReadOnlyChannelRefusesMatrixToSlack(t *testing.T) {
++	s := &SlackClient{Main: &SlackConnector{}}
++	s.Main.Config.ReadOnlyChannels = []string{"C_RO"}
++	ro, rw := testPortal("T1-C_RO"), testPortal("T1-C_RW")
++	ctx := context.Background()
++	msg := func(p *bridgev2.Portal) *bridgev2.MatrixMessage {
++		m := &bridgev2.MatrixMessage{}
++		m.Portal = p
++		return m
++	}
++	if _, err := s.HandleMatrixMessage(ctx, msg(ro)); !isRO(err) {
++		t.Errorf("message: got %v", err)
++	}
++	edit := &bridgev2.MatrixEdit{}
++	edit.Portal = ro
++	if err := s.HandleMatrixEdit(ctx, edit); !isRO(err) {
++		t.Errorf("edit: got %v", err)
++	}
++	rm := &bridgev2.MatrixMessageRemove{}
++	rm.Portal = ro
++	if err := s.HandleMatrixMessageRemove(ctx, rm); !isRO(err) {
++		t.Errorf("remove: got %v", err)
++	}
++	re := &bridgev2.MatrixReaction{}
++	re.Portal = ro
++	if _, err := s.HandleMatrixReaction(ctx, re); !isRO(err) {
++		t.Errorf("reaction: got %v", err)
++	}
++	if err := s.HandleMatrixReadReceipt(ctx, &bridgev2.MatrixReadReceipt{Portal: ro}); err != nil {
++		t.Errorf("read receipt must be a silent no-op, got %v", err)
++	}
++	if err := s.HandleMatrixTyping(ctx, &bridgev2.MatrixTyping{Portal: ro, IsTyping: true}); err != nil {
++		t.Errorf("typing must be a silent no-op, got %v", err)
++	}
++	if !s.isReadOnlyPortal(ro) || s.isReadOnlyPortal(rw) || s.isReadOnlyPortal(nil) {
++		t.Error("isReadOnlyPortal wrong")
++	}
++	// a non-listed portal still takes the normal path (Client nil -> ErrNotLoggedIn)
++	if _, err := s.HandleMatrixMessage(ctx, msg(rw)); err != bridgev2.ErrNotLoggedIn {
++		t.Errorf("rw message: got %v, want ErrNotLoggedIn", err)
++	}
++}
++
++func isRO(err error) bool { return err != nil && strings.Contains(err.Error(), "read-only") }
