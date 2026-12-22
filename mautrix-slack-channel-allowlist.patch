@@ -1,3 +1,152 @@
+diff --git a/cmd/mautrix-slack/logfilter.go b/cmd/mautrix-slack/logfilter.go
+new file mode 100644
+index 0000000..062ebb4
+--- /dev/null
++++ b/cmd/mautrix-slack/logfilter.go
+@@ -0,0 +1,52 @@
++package main
++
++import (
++	"bytes"
++	"io"
++
++	"go.mau.fi/zeroconfig"
++	"gopkg.in/natefinch/lumberjack.v2"
++)
++
++// bhd patch (CS-167): mautrix-go crypto warns on every transaction that has OTK
++// counts for the double-puppeted user. It's ~90% of all log lines, and no log
++// level can drop it without dropping all other warnings too.
++var otkFloodMarker = []byte("Dropping OTK counts targeted to someone else")
++
++type otkFloodFilter struct {
++	w io.Writer
++}
++
++func newOTKFloodFilter(w io.Writer) io.Writer {
++	return otkFloodFilter{w: w}
++}
++
++func (f otkFloodFilter) Write(p []byte) (int, error) {
++	if bytes.Contains(p, otkFloodMarker) {
++		return len(p), nil
++	}
++	return f.w.Write(p)
++}
++
++// installLogFilters wraps the stdout and file log writers with the filters.
++// It must be called before the log config is compiled.
++func installLogFilters() {
++	zeroconfig.RegisterWriter(zeroconfig.WriterTypeStdout, func(_ *zeroconfig.WriterConfig) (io.Writer, error) {
++		return newOTKFloodFilter(zeroconfig.Stdout), nil
++	})
++	// Same as the unexported compileFile in zeroconfig.
++	zeroconfig.RegisterWriter(zeroconfig.WriterTypeFile, func(wc *zeroconfig.WriterConfig) (io.Writer, error) {
++		writer := &lumberjack.Logger{
++			Filename:   wc.Filename,
++			MaxSize:    wc.MaxSize,
++			MaxAge:     wc.MaxAge,
++			MaxBackups: wc.MaxBackups,
++			LocalTime:  wc.LocalTime,
++			Compress:   wc.Compress,
++		}
++		if err := writer.Rotate(); err != nil {
++			return nil, err
++		}
++		return newOTKFloodFilter(writer), nil
++	})
++}
+diff --git a/cmd/mautrix-slack/logfilter_test.go b/cmd/mautrix-slack/logfilter_test.go
+new file mode 100644
+index 0000000..18c03ab
+--- /dev/null
++++ b/cmd/mautrix-slack/logfilter_test.go
+@@ -0,0 +1,44 @@
++package main
++
++// bhd patch (CS-167): drop the benign per-transaction crypto warning
++// "Dropping OTK counts targeted to someone else" (OTK counts for the
++// double-puppeted user, ~90% of all log lines) and nothing else.
++
++import (
++	"bytes"
++	"testing"
++
++	"github.com/rs/zerolog"
++	"go.mau.fi/zeroconfig"
++)
++
++func TestOTKFloodFilter(t *testing.T) {
++	var buf bytes.Buffer
++	log := zerolog.New(newOTKFloodFilter(&buf)).With().Str("component", "crypto").Logger()
++	log.Warn().Str("target_user_id", "@bhd:example").Msg("Dropping OTK counts targeted to someone else")
++	if buf.Len() != 0 {
++		t.Fatalf("OTK flood line not dropped: %s", buf.String())
++	}
++	log.Warn().Msg("Failed to decrypt event")
++	if !bytes.Contains(buf.Bytes(), []byte("Failed to decrypt event")) {
++		t.Fatalf("other crypto warning dropped: %q", buf.String())
++	}
++}
++
++func TestOTKFloodFilterWiredIntoConfiguredWriters(t *testing.T) {
++	var buf bytes.Buffer
++	old := zeroconfig.Stdout
++	zeroconfig.Stdout = &buf
++	defer func() { zeroconfig.Stdout = old }()
++	installLogFilters()
++	cfg := zeroconfig.Config{Writers: []zeroconfig.WriterConfig{{Type: zeroconfig.WriterTypeStdout, Format: zeroconfig.LogFormatJSON}}}
++	log, err := cfg.Compile()
++	if err != nil {
++		t.Fatal(err)
++	}
++	log.Warn().Msg("Dropping OTK counts targeted to someone else")
++	log.Info().Msg("kept")
++	if bytes.Contains(buf.Bytes(), []byte("Dropping OTK")) || !bytes.Contains(buf.Bytes(), []byte("kept")) {
++		t.Fatalf("configured stdout writer not filtered: %q", buf.String())
++	}
++}
+diff --git a/cmd/mautrix-slack/main.go b/cmd/mautrix-slack/main.go
+index 213b7c6..8093414 100644
+--- a/cmd/mautrix-slack/main.go
++++ b/cmd/mautrix-slack/main.go
+@@ -43,5 +43,7 @@ var m = mxmain.BridgeMain{
+ func main() {
+ 	slackdb.PostgresArrayWrapper = pq.Array
+ 	m.InitVersion(Tag, Commit, BuildTime)
++	// bhd patch (CS-167): must run before m.Run compiles the log config.
++	installLogFilters()
+ 	m.Run()
+ }
+diff --git a/go.mod b/go.mod
+index 333069e..c43747a 100644
+--- a/go.mod
++++ b/go.mod
+@@ -14,7 +14,9 @@ require (
+ 	github.com/stretchr/testify v1.12.0
+ 	github.com/yuin/goldmark v1.8.7
+ 	go.mau.fi/util v0.11.1
++	go.mau.fi/zeroconfig v0.2.0
+ 	golang.org/x/net v0.62.0
++	gopkg.in/natefinch/lumberjack.v2 v2.2.1
+ 	gopkg.in/yaml.v3 v3.0.1
+ 	maunium.net/go/mautrix v0.33.0
+ )
+@@ -34,14 +36,12 @@ require (
+ 	github.com/tidwall/match v1.1.1 // indirect
+ 	github.com/tidwall/pretty v1.3.0 // indirect
+ 	github.com/tidwall/sjson v1.2.5 // indirect
+-	go.mau.fi/zeroconfig v0.2.0 // indirect
+ 	golang.org/x/crypto v0.59.0 // indirect
+ 	golang.org/x/exp v0.0.0-20261113113407-e3970619a1a4 // indirect
+ 	golang.org/x/mod v0.43.0 // indirect
+ 	golang.org/x/sync v0.25.0 // indirect
+ 	golang.org/x/sys v0.50.0 // indirect
+ 	golang.org/x/text v0.44.0 // indirect
+-	gopkg.in/natefinch/lumberjack.v2 v2.2.1 // indirect
+ 	maunium.net/go/mauflag v1.0.0 // indirect
+ )
+ 
 diff --git a/pkg/connector/allowlist_test.go b/pkg/connector/allowlist_test.go
 new file mode 100644
 index 0000000..d34337c
@@ -29,10 +178,31 @@ index 0000000..d34337c
 +	}
 +}
 diff --git a/pkg/connector/client.go b/pkg/connector/client.go
-index 096ad51..73be977 100644
+index 096ad51..0ac7bee 100644
 --- a/pkg/connector/client.go
 +++ b/pkg/connector/client.go
-@@ -548,6 +548,9 @@ func (s *SlackClient) isDMChannel(channelID string) bool {
+@@ -536,21 +536,51 @@ func (s *SlackClient) addDMChannelIDUnchecked(channelID string) {
+ //
+ //	IMs in the boot response ---------------------.
+ //	IMs and MPIMs from conversations.list --------+
+-//	im_created data ------------------------------+--> dmChannelIDs --> isDMChannel --> wrapEvent
+-//	channel_joined or group_joined data ----------+
+-//	CreateGroup response -------------------------'
+-//	ID that starts with D ---------------------------------------^ (does not use dmChannelIDs)
++//	im_created data ------------------------------+--> dmChannelIDs --> isDMChannel --> shouldBridgeChannel --> wrapEvent
++//	channel_joined or group_joined data ----------+          ^                               |
++//	CreateGroup response -------------------------+          |                               |
++//	conversations.info for an unknown ID ---------'          |          (unknown ID)         |
++//	        ^------------------------------------------------|-------------------------------'
++//	ID that starts with D -----------------------------------' (does not use dmChannelIDs)
+ //
+-// conversations.list is the only source for MPIMs that existed before the
+-// connection. If dmChannelIDs does not contain an MPIM, isDMChannel returns
+-// false. As a result, wrapEvent discards events for the MPIM.
++// conversations.list is the only bulk source for MPIMs that existed before the
++// connection. An MPIM created later is announced with mpim_joined, which slackgo
++// does not parse, so shouldBridgeChannel looks up unknown IDs on demand.
+ func (s *SlackClient) isDMChannel(channelID string) bool {
  	if !s.Main.Config.DMOnly || strings.HasPrefix(channelID, "D") {
  		return true
  	}
@@ -42,7 +212,35 @@ index 096ad51..73be977 100644
  	return s.dmChannelIDs.Has(channelID)
  }
  
-@@ -662,6 +665,9 @@ func (s *SlackClient) syncChannels(ctx context.Context, channels []*slack.Channe
++// shouldBridgeChannel is isDMChannel plus a lookup for conversations that are
++// not known yet. Successful lookups are cached, failed lookups are retried on
++// the next event.
++func (s *SlackClient) shouldBridgeChannel(ctx context.Context, channelID string) bool {
++	if s.isDMChannel(channelID) {
++		return true
++	}
++	// A channel can't turn into a DM, so an expired cache entry is still fine here.
++	info, err := s.fetchChatInfoWithCache(ctx, channelID, true)
++	if errors.Is(err, errChatInfoAlreadyAttempted) {
++		// There's no cached result, so the earlier attempt failed.
++		info, err = s.fetchChatInfoWithCache(ctx, channelID, false)
++	}
++	if err != nil {
++		zerolog.Ctx(ctx).Warn().Err(err).Str("channel_id", channelID).
++			Msg("Failed to check if unknown channel is a DM, dropping event")
++		return false
++	} else if !info.IsIM && !info.IsMpIM {
++		return false
++	}
++	zerolog.Ctx(ctx).Debug().Str("channel_id", channelID).Msg("Discovered new DM channel")
++	s.addDMChannel(info)
++	return true
++}
++
+ func (s *SlackClient) getLatestMessageIDs(ctx context.Context) map[string]string {
+ 	if !s.IsRealUser {
+ 		return nil
+@@ -662,6 +692,9 @@ func (s *SlackClient) syncChannels(ctx context.Context, channels []*slack.Channe
  			}
  		}
  	}
@@ -52,7 +250,7 @@ index 096ad51..73be977 100644
  	if latestMessageIDs != nil {
  		slices.SortFunc(channels, func(a, b *slack.Channel) int {
  			return cmp.Compare(latestMessageIDs[a.ID], latestMessageIDs[b.ID])
-@@ -813,3 +819,20 @@ func (s *SlackClient) FillBridgeState(state status.BridgeState) status.BridgeSta
+@@ -813,3 +846,20 @@ func (s *SlackClient) FillBridgeState(state status.BridgeState) status.BridgeSta
  	state.Info["real_login_id"] = s.UserLogin.ID
  	return state
  }
@@ -93,6 +291,150 @@ index a4f443f..c326d07 100644
 +	helper.Copy(up.List, "channel_allowlist")
  	helper.Copy(up.Int, "backfill", "conversation_count")
  }
+diff --git a/pkg/connector/dmgate_test.go b/pkg/connector/dmgate_test.go
+new file mode 100644
+index 0000000..1d0913b
+--- /dev/null
++++ b/pkg/connector/dmgate_test.go
+@@ -0,0 +1,138 @@
++package connector
++
++// bhd patch (CS-167): in dm_only mode a conversation that appears AFTER the
++// bridge started (new group DM / MPIM; Slack sends mpim_joined which slackgo
++// does not parse) must still be bridged on its first event, without restart.
++
++import (
++	"context"
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"sync/atomic"
++	"testing"
++
++	"github.com/slack-go/slack"
++	"go.mau.fi/util/exsync"
++	"maunium.net/go/mautrix/bridgev2"
++	"maunium.net/go/mautrix/bridgev2/bridgeconfig"
++	"maunium.net/go/mautrix/bridgev2/database"
++)
++
++type fakeSlackInfo struct {
++	calls atomic.Int32
++	srv   *httptest.Server
++}
++
++func newFakeSlackInfo(t *testing.T) *fakeSlackInfo {
++	f := &fakeSlackInfo{}
++	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if r.URL.Path != "/conversations.info" {
++			t.Errorf("unexpected Slack API call %s", r.URL.Path)
++			http.Error(w, "unexpected", 404)
++			return
++		}
++		f.calls.Add(1)
++		_ = r.ParseForm()
++		ch := map[string]any{"id": r.Form.Get("channel")}
++		switch r.Form.Get("channel") {
++		case "C_NEW_MPIM":
++			ch["is_mpim"] = true
++			ch["is_group"] = true
++		case "D_NEW_IM":
++			ch["is_im"] = true
++		case "C_PUBLIC":
++			ch["is_channel"] = true
++		default:
++			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "channel_not_found"})
++			return
++		}
++		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "channel": ch})
++	}))
++	t.Cleanup(f.srv.Close)
++	return f
++}
++
++func newDMOnlyTestClient(f *fakeSlackInfo) *SlackClient {
++	main := &SlackConnector{br: &bridgev2.Bridge{Config: &bridgeconfig.BridgeConfig{SplitPortals: true}}}
++	main.Config.DMOnly = true
++	main.Config.ChannelAllowlist = []string{"C_ALLOWED"}
++	return &SlackClient{
++		Main:                   main,
++		UserLogin:              &bridgev2.UserLogin{UserLogin: &database.UserLogin{ID: "T1-U1"}},
++		Client:                 slack.New("xoxc-test", slack.OptionAPIURL(f.srv.URL+"/")),
++		TeamID:                 "T1",
++		UserID:                 "U1",
++		chatInfoCache:          make(map[string]chatInfoCacheEntry),
++		chatInfoFetchAttempted: make(map[string]bool),
++		dmChannelIDs:           exsync.NewSet[string](),
++	}
++}
++
++func TestWrapEventNewMPIMAfterStartIsBridged(t *testing.T) {
++	f := newFakeSlackInfo(t)
++	s := newDMOnlyTestClient(f)
++	ctx := context.Background()
++
++	// MPIM unknown at startup (not in dmChannelIDs): first event must create/route a portal.
++	wrapped, err := s.wrapEvent(ctx, &slack.UserTypingEvent{Type: "user_typing", Channel: "C_NEW_MPIM", User: "U2"})
++	if err != nil {
++		t.Fatalf("wrapEvent error: %v", err)
++	}
++	if wrapped == nil {
++		t.Fatal("event in group DM created after bridge start was dropped (want bridged)")
++	}
++	if !s.dmChannelIDs.Has("C_NEW_MPIM") {
++		t.Error("new MPIM not remembered in dmChannelIDs")
++	}
++	// Remembered: no second lookup.
++	before := f.calls.Load()
++	if w, _ := s.wrapEvent(ctx, &slack.UserTypingEvent{Type: "user_typing", Channel: "C_NEW_MPIM", User: "U2"}); w == nil {
++		t.Error("second event in new MPIM dropped")
++	}
++	if f.calls.Load() != before {
++		t.Error("known MPIM triggered another conversations.info call")
++	}
++}
++
++func TestWrapEventDMOnlyStillDropsUnlistedChannels(t *testing.T) {
++	f := newFakeSlackInfo(t)
++	s := newDMOnlyTestClient(f)
++	ctx := context.Background()
++
++	for i := 0; i < 3; i++ {
++		wrapped, err := s.wrapEvent(ctx, &slack.UserTypingEvent{Type: "user_typing", Channel: "C_PUBLIC", User: "U2"})
++		if err != nil || wrapped != nil {
++			t.Fatalf("public channel not in allowlist must be dropped, got %v %v", wrapped, err)
++		}
++	}
++	if n := f.calls.Load(); n > 1 {
++		t.Errorf("public channel looked up %d times, want at most 1 (cached)", n)
++	}
++	// D-prefixed IMs and allowlisted channels need no lookup at all.
++	before := f.calls.Load()
++	for _, id := range []string{"D_KNOWN", "C_ALLOWED"} {
++		if w, _ := s.wrapEvent(ctx, &slack.UserTypingEvent{Type: "user_typing", Channel: id, User: "U2"}); w == nil {
++			t.Errorf("%s dropped", id)
++		}
++	}
++	if f.calls.Load() != before {
++		t.Error("D-prefixed / allowlisted channel triggered a lookup")
++	}
++}
++
++func TestWrapEventLookupErrorIsRetried(t *testing.T) {
++	f := newFakeSlackInfo(t)
++	s := newDMOnlyTestClient(f)
++	ctx := context.Background()
++	// channel_not_found (transient for a just-created conversation) must not
++	// permanently blacklist the channel.
++	if w, _ := s.wrapEvent(ctx, &slack.UserTypingEvent{Type: "user_typing", Channel: "C_UNKNOWN", User: "U2"}); w != nil {
++		t.Fatal("unresolvable channel must be dropped")
++	}
++	before := f.calls.Load()
++	_, _ = s.wrapEvent(ctx, &slack.UserTypingEvent{Type: "user_typing", Channel: "C_UNKNOWN", User: "U2"})
++	if f.calls.Load() == before {
++		t.Error("failed lookup was not retried on the next event")
++	}
++}
 diff --git a/pkg/connector/example-config.yaml b/pkg/connector/example-config.yaml
 index 6478495..cb19afc 100644
 --- a/pkg/connector/example-config.yaml
@@ -106,3 +448,16 @@ index 6478495..cb19afc 100644
  
  # Options for backfilling messages from Slack.
  backfill:
+diff --git a/pkg/connector/handleslack.go b/pkg/connector/handleslack.go
+index a5b54b1..952c3ee 100644
+--- a/pkg/connector/handleslack.go
++++ b/pkg/connector/handleslack.go
+@@ -241,7 +241,7 @@ func (s *SlackClient) wrapEvent(ctx context.Context, rawEvt any) (bridgev2.Remot
+ 		case *slack.GroupJoinedEvent:
+ 			s.addDMChannel(&evt.Channel)
+ 		}
+-		if channelID := slackEventChannelID(rawEvt); channelID != "" && !s.isDMChannel(channelID) {
++		if channelID := slackEventChannelID(rawEvt); channelID != "" && !s.shouldBridgeChannel(ctx, channelID) {
+ 			return nil, nil
+ 		}
+ 	}
